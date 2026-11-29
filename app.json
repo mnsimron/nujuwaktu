@@ -3,8 +3,16 @@
     "name": "NujuWaktu",
     "slug": "nujuwaktu",
     "version": "1.0.0",
+    "jsEngine": "hermes",
+    "assetBundlePatterns": [
+      "assets/images/nuju-icon.jpeg",
+      "assets/images/shalat-card.jpeg"
+    ],
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/images/nuju-icon.jpeg",
+    "splash": {
+      "backgroundColor": "#0052D4"
+    },
     "scheme": "nujuwaktu",
     "userInterfaceStyle": "automatic",
     "ios": {
@@ -13,10 +21,8 @@
     "android": {
       "package": "com.nujuwaktu.app",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#0052D4",
+        "foregroundImage": "./assets/images/nuju-icon.jpeg"
       },
       "predictiveBackGestureEnabled": false,
       "permissions": [
@@ -45,9 +51,18 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#0052D4"
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "enableMinifyInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "useLegacyPackaging": true,
+            "buildArchs": ["arm64-v8a"]
+          }
         }
       ]
     ],

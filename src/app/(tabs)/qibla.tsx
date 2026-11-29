@@ -1,9 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
+import { useFocusEffect } from 'expo-router';
 import { Magnetometer } from 'expo-sensors';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Animated,
+  Easing,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -26,6 +29,8 @@ type LocationState =
   | { status: 'unavailable'; message: 'Lokasi perangkat tidak tersedia' }
   | { status: 'ready'; message: 'Lokasi berhasil ditemukan' };
 
+type SensorStatus = 'waiting' | 'active' | 'unavailable';
+
 function shortestAngleDifference(first: number, second: number): number {
   return Math.abs(((first - second + 540) % 360) - 180);
 }
@@ -39,106 +44,220 @@ export default function QiblaScreen() {
   });
   const [qiblaBearing, setQiblaBearing] = useState<number | null>(null);
   const [heading, setHeading] = useState(0);
-  const [sensorAvailable, setSensorAvailable] = useState(true);
+  const [sensorStatus, setSensorStatus] = useState<SensorStatus>('waiting');
+  const [sensorSource, setSensorSource] = useState<'native' | 'magnetometer'>(
+    'native',
+  );
+  const [calibrationAttempt, setCalibrationAttempt] = useState(0);
+  const [animatedHeading] = useState(() => new Animated.Value(0));
+  const continuousHeading = useRef(0);
+  const lastHeadingUiUpdate = useRef(0);
   const filteredHeading = useRef<{ sine: number; cosine: number } | null>(null);
   const wasAligned = useRef(false);
 
-  const requestLocation = async () => {
+  const restartCompass = useCallback(() => {
+    animatedHeading.stopAnimation();
+    animatedHeading.setValue(0);
+    continuousHeading.current = 0;
+    lastHeadingUiUpdate.current = 0;
     setLocationState({ status: 'loading', message: 'Meminta izin lokasi...' });
     setQiblaBearing(null);
+    setHeading(0);
+    setSensorStatus('waiting');
+    setSensorSource('native');
+    filteredHeading.current = null;
+    setCalibrationAttempt((attempt) => attempt + 1);
+  }, [animatedHeading]);
 
-    try {
-      const permission = await Location.requestForegroundPermissionsAsync();
-      if (permission.status !== 'granted') {
-        setLocationState({ status: 'denied', message: 'Izin lokasi ditolak' });
-        return;
-      }
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      let usedFallback = false;
+      let receivedHeading = false;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let headingSubscription: Location.LocationSubscription | null = null;
+      let magnetometerSubscription:
+        | ReturnType<typeof Magnetometer.addListener>
+        | null = null;
 
-      const servicesEnabled = await Location.hasServicesEnabledAsync();
-      if (!servicesEnabled) {
-        setLocationState({
-          status: 'unavailable',
-          message: 'Lokasi perangkat tidak tersedia',
-        });
-        return;
-      }
+      const updateHeading = (rawHeading: number) => {
+        if (!active || !Number.isFinite(rawHeading)) return;
 
-      const position = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      });
-      const bearing = calculateQiblaBearing(
-        position.coords.latitude,
-        position.coords.longitude,
-      );
-      setQiblaBearing(bearing);
-      setLocationState({ status: 'ready', message: 'Lokasi berhasil ditemukan' });
-    } catch {
-      setLocationState({
-        status: 'unavailable',
-        message: 'Lokasi perangkat tidak tersedia',
-      });
-    }
-  };
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      void requestLocation();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, []);
-
-  useEffect(() => {
-    let subscription: ReturnType<typeof Magnetometer.addListener> | null = null;
-    let active = true;
-
-    Magnetometer.setUpdateInterval(100);
-    Magnetometer.isAvailableAsync()
-      .then((available) => {
-        if (!active) return;
-        setSensorAvailable(available);
-        if (!available) return;
-
-        subscription = Magnetometer.addListener(({ x, y }) => {
-          const rawHeading = normalizeDegrees((Math.atan2(y, x) * 180) / Math.PI);
-          const rawRadians = (rawHeading * Math.PI) / 180;
-          const alpha = 0.18;
-
-          if (!filteredHeading.current) {
-            filteredHeading.current = {
-              sine: Math.sin(rawRadians),
-              cosine: Math.cos(rawRadians),
-            };
-          } else {
-            filteredHeading.current = {
+        const normalizedHeading = normalizeDegrees(rawHeading);
+        const radians = (normalizedHeading * Math.PI) / 180;
+        const alpha = 0.2;
+        const current = filteredHeading.current;
+        filteredHeading.current = current
+          ? {
               sine:
-                alpha * Math.sin(rawRadians) +
-                (1 - alpha) * filteredHeading.current.sine,
+                alpha * Math.sin(radians) + (1 - alpha) * current.sine,
               cosine:
-                alpha * Math.cos(rawRadians) +
-                (1 - alpha) * filteredHeading.current.cosine,
-            };
+                alpha * Math.cos(radians) + (1 - alpha) * current.cosine,
+            }
+          : { sine: Math.sin(radians), cosine: Math.cos(radians) };
+
+        const filteredRadians = Math.atan2(
+          filteredHeading.current.sine,
+          filteredHeading.current.cosine,
+        );
+        const smoothedHeading = normalizeDegrees(
+          (filteredRadians * 180) / Math.PI,
+        );
+        const angularDelta =
+          ((
+            smoothedHeading -
+            normalizeDegrees(continuousHeading.current) +
+            540
+          ) %
+            360) -
+          180;
+        const nextContinuousHeading =
+          continuousHeading.current + angularDelta;
+        continuousHeading.current = nextContinuousHeading;
+        Animated.timing(animatedHeading, {
+          toValue: nextContinuousHeading,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+
+        const now = Date.now();
+        if (now - lastHeadingUiUpdate.current >= 100) {
+          setHeading(smoothedHeading);
+          lastHeadingUiUpdate.current = now;
+        }
+        setSensorStatus('active');
+      };
+
+      const startMagnetometerFallback = async () => {
+        if (!active || usedFallback || receivedHeading) return;
+        usedFallback = true;
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        headingSubscription?.remove();
+        headingSubscription = null;
+        setSensorSource('magnetometer');
+
+        try {
+          const available = await Magnetometer.isAvailableAsync();
+          if (!active) return;
+          if (!available) {
+            setSensorStatus('unavailable');
+            return;
           }
 
-          const filteredRadians = Math.atan2(
-            filteredHeading.current.sine,
-            filteredHeading.current.cosine,
-          );
-          setHeading(normalizeDegrees((filteredRadians * 180) / Math.PI));
-        });
-      })
-      .catch(() => {
-        if (active) setSensorAvailable(false);
-      });
+          Magnetometer.setUpdateInterval(50);
+          magnetometerSubscription = Magnetometer.addListener(({ x, y }) => {
+            const rawHeading = normalizeDegrees(
+              (Math.atan2(y, x) * 180) / Math.PI,
+            );
+            updateHeading(rawHeading);
+          });
+        } catch {
+          if (active) setSensorStatus('unavailable');
+        }
+      };
 
-    return () => {
-      active = false;
-      subscription?.remove();
-      filteredHeading.current = null;
-    };
-  }, []);
+      const startCompass = async (attempt: number) => {
+        setLocationState({
+          status: 'loading',
+          message: 'Meminta izin lokasi...',
+        });
+        setSensorStatus('waiting');
+        setSensorSource('native');
+        filteredHeading.current = null;
+        if (attempt > 0) setHeading(0);
+
+        try {
+          const permission = await Location.requestForegroundPermissionsAsync();
+          if (!active) return;
+          if (permission.status !== 'granted') {
+            setLocationState({ status: 'denied', message: 'Izin lokasi ditolak' });
+            setSensorStatus('unavailable');
+            return;
+          }
+
+          const servicesEnabled = await Location.hasServicesEnabledAsync();
+          if (!active) return;
+          if (!servicesEnabled) {
+            setLocationState({
+              status: 'unavailable',
+              message: 'Lokasi perangkat tidak tersedia',
+            });
+            setSensorStatus('unavailable');
+            return;
+          }
+
+          const position = await Location.getCurrentPositionAsync({
+            accuracy: Location.Accuracy.Balanced,
+          });
+          if (!active) return;
+
+          setQiblaBearing(
+            calculateQiblaBearing(
+              position.coords.latitude,
+              position.coords.longitude,
+            ),
+          );
+          setLocationState({
+            status: 'ready',
+            message: 'Lokasi berhasil ditemukan',
+          });
+
+          fallbackTimer = setTimeout(() => {
+            void startMagnetometerFallback();
+          }, 2000);
+
+          try {
+            const subscription = await Location.watchHeadingAsync(
+              (headingObject) => {
+                if (!active || usedFallback) return;
+                receivedHeading = true;
+                if (fallbackTimer) clearTimeout(fallbackTimer);
+                const deviceHeading =
+                  headingObject.trueHeading >= 0
+                    ? headingObject.trueHeading
+                    : headingObject.magHeading;
+                updateHeading(deviceHeading);
+              },
+              () => {
+                void startMagnetometerFallback();
+              },
+            );
+            if (!active || usedFallback) {
+              subscription.remove();
+              return;
+            }
+            headingSubscription = subscription;
+          } catch {
+            await startMagnetometerFallback();
+          }
+        } catch {
+          if (!active) return;
+          setLocationState({
+            status: 'unavailable',
+            message: 'Lokasi perangkat tidak tersedia',
+          });
+          setSensorStatus('unavailable');
+        }
+      };
+
+      void startCompass(calibrationAttempt);
+
+      return () => {
+        active = false;
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        headingSubscription?.remove();
+        magnetometerSubscription?.remove();
+        animatedHeading.stopAnimation();
+        filteredHeading.current = null;
+      };
+    }, [animatedHeading, calibrationAttempt]),
+  );
 
   const alignmentDifference =
-    qiblaBearing === null ? null : shortestAngleDifference(heading, qiblaBearing);
+    qiblaBearing === null || sensorStatus !== 'active'
+      ? null
+      : shortestAngleDifference(heading, qiblaBearing);
   const aligned = alignmentDifference !== null && alignmentDifference <= 3;
 
   useEffect(() => {
@@ -148,8 +267,17 @@ export default function QiblaScreen() {
     wasAligned.current = aligned;
   }, [aligned]);
 
-  const pointerRotation =
-    qiblaBearing === null ? 0 : normalizeDegrees(qiblaBearing - heading);
+  const dialRotation = animatedHeading.interpolate({
+    inputRange: [0, 360],
+    outputRange: ['0deg', '-360deg'],
+  });
+  const pointerRotation = animatedHeading.interpolate({
+    inputRange: [0, 360],
+    outputRange: [
+      `${qiblaBearing ?? 0}deg`,
+      `${(qiblaBearing ?? 0) - 360}deg`,
+    ],
+  });
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
@@ -164,11 +292,13 @@ export default function QiblaScreen() {
           {locationState.status !== 'ready' ? (
             <LocationStateCard
               locationState={locationState}
-              onRetry={locationState.status === 'denied' ? requestLocation : undefined}
+              onRetry={
+                locationState.status === 'denied' ? restartCompass : undefined
+              }
             />
           ) : null}
 
-          {!sensorAvailable ? (
+          {sensorStatus === 'unavailable' ? (
             <View style={styles.warningCard}>
               <Ionicons
                 name="warning-outline"
@@ -176,47 +306,107 @@ export default function QiblaScreen() {
                 color={COLORS.textPrimary}
               />
               <Text style={styles.warningText}>
-                Sensor magnetometer tidak tersedia pada perangkat ini.
+                Sensor kompas belum tersedia. Periksa izin lokasi dan pastikan
+                perangkat mendukung sensor kompas.
               </Text>
             </View>
           ) : null}
 
           <View style={isTablet ? styles.tabletCompassLayout : undefined}>
-            <View style={styles.compassWrapper}>
-              <View style={styles.compassDial}>
-                <Text style={[styles.cardinal, styles.north]}>U</Text>
-                <Text style={[styles.cardinal, styles.east]}>T</Text>
-                <Text style={[styles.cardinal, styles.south]}>S</Text>
-                <Text style={[styles.cardinal, styles.west]}>B</Text>
-
-                <View style={styles.dialCenter}>
-                  <Text style={styles.headingDegree}>{heading.toFixed(0)}°</Text>
-                  {qiblaBearing !== null ? (
-                    <Text style={styles.qiblaDirection}>
-                      {getIndonesianCardinalDirection(qiblaBearing)}
+            <View
+              style={isTablet ? styles.tabletCompassColumn : undefined}>
+              <View style={styles.compassWrapper}>
+                <Animated.View
+                  style={[
+                    styles.compassDial,
+                    { transform: [{ rotate: dialRotation }] },
+                  ]}>
+                  <Text style={[styles.cardinal, styles.north]}>U</Text>
+                  <Text style={[styles.cardinal, styles.east]}>T</Text>
+                  <Text style={[styles.cardinal, styles.south]}>S</Text>
+                  <Text style={[styles.cardinal, styles.west]}>B</Text>
+                </Animated.View>
+                <View pointerEvents="none" style={styles.dialCenter}>
+                  <View style={styles.dialCenterBadge}>
+                    <Text style={styles.headingDegree}>
+                      {sensorStatus === 'active'
+                        ? `${heading.toFixed(0)}°`
+                        : '--°'}
                     </Text>
-                  ) : (
-                    <Text style={styles.qiblaDirection}>Menunggu lokasi</Text>
-                  )}
+                    {qiblaBearing !== null ? (
+                      <Text style={styles.qiblaDirection}>
+                        {getIndonesianCardinalDirection(qiblaBearing)}
+                      </Text>
+                    ) : (
+                      <Text style={styles.qiblaDirection}>Menunggu lokasi</Text>
+                    )}
+                  </View>
                 </View>
-
-                {qiblaBearing !== null && sensorAvailable ? (
-                  <View
+                {qiblaBearing !== null && sensorStatus === 'active' ? (
+                  <Animated.View
                     style={[
                       styles.pointerContainer,
-                      { transform: [{ rotate: `${pointerRotation}deg` }] },
+                      { transform: [{ rotate: pointerRotation }] },
                     ]}>
                     <Ionicons
                       name="navigate"
                       size={72}
                       color={aligned ? COLORS.secondary : COLORS.primary}
                     />
-                  </View>
+                  </Animated.View>
                 ) : null}
               </View>
             </View>
 
-            <View style={styles.readoutColumn}>
+            <View
+              style={[
+                styles.readoutColumn,
+                isTablet && styles.tabletReadoutColumn,
+              ]}>
+              <View
+                style={[
+                  styles.sensorStatusPill,
+                  sensorStatus === 'active'
+                    ? styles.sensorActive
+                    : styles.sensorWaiting,
+                ]}>
+                <View
+                  style={[
+                    styles.sensorStatusDot,
+                    sensorStatus === 'active'
+                      ? styles.sensorActiveDot
+                      : styles.sensorWaitingDot,
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.sensorStatusText,
+                    sensorStatus === 'active'
+                      ? styles.sensorActiveText
+                      : styles.sensorWaitingText,
+                  ]}>
+                  {sensorStatus === 'active'
+                    ? sensorSource === 'native'
+                      ? 'Sensor Aktif'
+                      : 'Sensor Aktif (Magnetometer)'
+                    : sensorStatus === 'waiting'
+                      ? 'Menunggu Sinyal Kompas...'
+                      : 'Sensor Kompas Tidak Tersedia'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={restartCompass}
+                style={styles.recalibrateButton}
+                accessibilityRole="button"
+                accessibilityLabel="Kalibrasi ulang sensor kompas">
+                <Ionicons
+                  name="refresh-outline"
+                  size={18}
+                  color={COLORS.primary}
+                />
+                <Text style={styles.recalibrateText}>Kalibrasi Ulang</Text>
+              </Pressable>
+
               <View
                 style={[
                   styles.statusCard,
@@ -230,16 +420,22 @@ export default function QiblaScreen() {
                 <Text style={styles.statusText}>
                   {aligned
                     ? 'Arah Kiblat Tepat'
-                    : qiblaBearing === null
-                      ? 'Menentukan arah Kiblat'
-                      : 'Putar perangkat perlahan'}
+                    : sensorStatus !== 'active'
+                      ? sensorStatus === 'waiting'
+                        ? 'Menunggu sinyal kompas'
+                        : 'Sensor kompas tidak aktif'
+                      : qiblaBearing === null
+                        ? 'Menentukan arah Kiblat'
+                        : 'Putar perangkat perlahan'}
                 </Text>
               </View>
 
               <View style={styles.readoutCard}>
                 <View style={styles.readoutItem}>
                   <Text style={styles.readoutLabel}>Arah perangkat</Text>
-                  <Text style={styles.readoutValue}>{heading.toFixed(1)}°</Text>
+                  <Text style={styles.readoutValue}>
+                    {sensorStatus === 'active' ? `${heading.toFixed(1)}°` : '--°'}
+                  </Text>
                 </View>
                 <View style={styles.readoutDivider} />
                 <View style={styles.readoutItem}>
@@ -359,8 +555,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: SPACING.xl,
   },
-  compassWrapper: {
+  tabletCompassColumn: {
+    flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compassWrapper: {
+    width: 300,
+    height: 300,
+    alignSelf: 'center',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   compassDial: {
     width: 300,
@@ -369,6 +574,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: COLORS.border,
     backgroundColor: COLORS.surface,
+    alignSelf: 'center',
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -383,7 +589,18 @@ const styles = StyleSheet.create({
   south: { bottom: 14 },
   west: { left: 18 },
   dialCenter: {
+    ...StyleSheet.absoluteFill,
     alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+  },
+  dialCenterBadge: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.lg,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
   },
   headingDegree: {
     color: COLORS.textPrimary,
@@ -395,11 +612,10 @@ const styles = StyleSheet.create({
     fontSize: TYPOGRAPHY.caption,
   },
   pointerContainer: {
-    position: 'absolute',
-    width: 300,
-    height: 300,
+    ...StyleSheet.absoluteFill,
     justifyContent: 'flex-start',
     alignItems: 'center',
+    paddingTop: 14,
   },
   statusCard: {
     minHeight: 56,
@@ -422,8 +638,67 @@ const styles = StyleSheet.create({
     fontSize: TYPOGRAPHY.subheading,
     fontWeight: '800',
   },
+  sensorStatusPill: {
+    minHeight: 36,
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: SPACING.md,
+    marginBottom: SPACING.sm,
+  },
+  sensorActive: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.success,
+  },
+  sensorWaiting: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  sensorStatusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: RADIUS.pill,
+  },
+  sensorActiveDot: {
+    backgroundColor: COLORS.success,
+  },
+  sensorWaitingDot: {
+    backgroundColor: COLORS.textSecondary,
+  },
+  sensorStatusText: {
+    fontSize: TYPOGRAPHY.caption,
+    fontWeight: '700',
+  },
+  sensorActiveText: {
+    color: COLORS.success,
+  },
+  sensorWaitingText: {
+    color: COLORS.textSecondary,
+  },
+  recalibrateButton: {
+    minHeight: 44,
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.xs,
+    paddingHorizontal: SPACING.sm,
+    marginBottom: SPACING.sm,
+  },
+  recalibrateText: {
+    color: COLORS.primary,
+    fontSize: TYPOGRAPHY.body,
+    fontWeight: '700',
+  },
   readoutColumn: {
     marginTop: SPACING.lg,
+  },
+  tabletReadoutColumn: {
+    flex: 1,
+    marginTop: 0,
   },
   readoutCard: {
     minHeight: 88,

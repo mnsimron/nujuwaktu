@@ -3,6 +3,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  ImageBackground,
   Linking,
   Pressable,
   RefreshControl,
@@ -352,11 +353,17 @@ function HeroCard({
   countdown: string;
 }) {
   return (
-    <LinearGradient
-      colors={[COLORS.primary, COLORS.primaryDark]}
-      start={{ x: 0, y: 0 }}
-      end={{ x: 1, y: 1 }}
+    <ImageBackground
+      source={require('../../../assets/images/shalat-card.jpeg')}
+      resizeMode="cover"
+      imageStyle={styles.heroImage}
       style={styles.heroCard}>
+      <LinearGradient
+        colors={['rgba(0, 82, 212, 0.45)', 'rgba(0, 57, 148, 0.05)']}
+        start={{ x: 0, y: 0.5 }}
+        end={{ x: 1, y: 0.5 }}
+        style={styles.heroOverlay}
+      />
       <View>
         <Text style={styles.heroLabel}>Shalat Berikutnya</Text>
         <Text style={styles.heroPrayerName}>{upcoming?.name ?? 'Subuh'}</Text>
@@ -366,7 +373,7 @@ function HeroCard({
         <Ionicons name="time-outline" size={16} color={COLORS.textPrimary} />
         <Text style={styles.countdownText}>{countdown}</Text>
       </View>
-    </LinearGradient>
+    </ImageBackground>
   );
 }
 
@@ -472,11 +479,19 @@ const styles = StyleSheet.create({
   },
   heroCard: {
     minHeight: 180,
-    borderRadius: RADIUS.xl,
+    borderRadius: 20,
+    overflow: 'hidden',
+    backgroundColor: COLORS.primary,
     padding: SPACING.lg,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-end',
+  },
+  heroImage: {
+    borderRadius: 20,
+  },
+  heroOverlay: {
+    ...StyleSheet.absoluteFill,
   },
   heroLabel: {
     color: COLORS.surface,
